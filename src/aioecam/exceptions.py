@@ -17,6 +17,10 @@ class CommandTimeout(EcamError):
     """The machine did not confirm a command in time."""
 
 
+class NotFetched(CommandTimeout):
+    """The Wi-Fi module did not fetch the command at all (it never reached the machine)."""
+
+
 class CommandRejected(EcamError):
     """The machine refused a command (e.g. not ready, missing accessory)."""
 

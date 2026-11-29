@@ -228,6 +228,9 @@ class EcamDevice:
         self._listeners: list[StateCallback] = []
         self._changed = asyncio.Event()
         self._responses: list[asyncio.Queue[tuple[Frame, str]]] = []
+        # One request/answer exchange at a time: they all write the same
+        # data_request property, and parallel ones made the machine drop answers.
+        self._exchange_lock = asyncio.Lock()
         self._answer_properties: dict[Frame, str] = {}
         self._poller: asyncio.Task[None] | None = None
         link.subscribe(self._on_monitor, name=profile.monitor_property)
@@ -246,6 +249,11 @@ class EcamDevice:
     def subscribe(self, callback: StateCallback) -> Callable[[], None]:
         self._listeners.append(callback)
         return _remover(self._listeners, callback)
+
+    @property
+    def exchange_in_progress(self) -> bool:
+        """A request/answer exchange (settings, statistics, ...) is running or queued."""
+        return self._exchange_lock.locked()
 
     def is_busy(self) -> bool:
         return self.state is not None and self.profile.is_busy(self.state)
@@ -467,6 +475,22 @@ class EcamDevice:
         Answers arrive as datapoints of any property (see ``__init__``).
         ``0xE1`` means the machine was busy and dropped the request.
         """
+        # Waiting for the lock is not part of ``timeout``: each holder is bounded
+        # by its own timeout, and this exchange gets its full time once it runs.
+        async with self._exchange_lock:
+            return await self._exchange_locked(
+                frame, accept, timeout=timeout, what=what, poll_answer=poll_answer
+            )
+
+    async def _exchange_locked(
+        self,
+        frame: Frame,
+        accept: Callable[[Frame], T | None],
+        *,
+        timeout: float,
+        what: str,
+        poll_answer: bool,
+    ) -> T:
         queue: asyncio.Queue[tuple[Frame, str]] = asyncio.Queue()
         expect = getattr(self.link, "expect_answers", None)
         try:

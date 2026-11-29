@@ -345,6 +345,31 @@ async def test_settings_roundtrip(rig: tuple[EcamDevice, FakeMachine]) -> None:
     assert machine.settings[0x3E] == 1
 
 
+async def test_exchanges_run_one_at_a_time(rig: tuple[EcamDevice, FakeMachine]) -> None:
+    ecam, _ = rig
+    order: list[str] = []
+    original = ecam._exchange_locked
+
+    async def traced(frame, accept, **kwargs):  # type: ignore[no-untyped-def]
+        order.append(f"start {kwargs['what']}")
+        try:
+            return await original(frame, accept, **kwargs)
+        finally:
+            order.append(f"end {kwargs['what']}")
+
+    ecam._exchange_locked = traced  # type: ignore[method-assign]
+    first = asyncio.create_task(ecam.read_setting("auto_off", timeout=3))
+    second = asyncio.create_task(ecam.read_setting("water_hardness", timeout=3))
+    await asyncio.sleep(0)
+    assert ecam.exchange_in_progress
+    assert await first == 2 and await second == 1
+    assert order == [
+        "start read auto_off", "end read auto_off",
+        "start read water_hardness", "end read water_hardness",
+    ]  # fmt: skip
+    assert not ecam.exchange_in_progress
+
+
 async def test_setting_write_dropped_by_machine_is_detected(
     rig: tuple[EcamDevice, FakeMachine],
 ) -> None:

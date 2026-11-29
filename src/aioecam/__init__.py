@@ -16,6 +16,7 @@ from aioecam.exceptions import (
     EcamError,
     FrameError,
     NotConnected,
+    NotFetched,
 )
 
 try:
@@ -30,5 +31,6 @@ __all__ = [
     "EcamError",
     "FrameError",
     "NotConnected",
+    "NotFetched",
     "__version__",
 ]

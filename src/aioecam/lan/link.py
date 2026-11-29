@@ -32,7 +32,7 @@ from typing import Any
 import aiohttp
 
 from aioecam._util import remover as _remover
-from aioecam.exceptions import CommandTimeout, NotConnected
+from aioecam.exceptions import CommandTimeout, NotConnected, NotFetched
 from aioecam.lan.crypto import LanSession, SessionError
 from aioecam.lan.messages import Datapoint, property_get, property_set
 
@@ -53,6 +53,9 @@ class LinkStats:
     registrations: int = 0
     key_exchanges: int = 0
     liveness_failures: int = 0
+    # Sessions in a row that did the key exchange but never fetched commands
+    # (a hung module firmware). Reset by the first commands poll.
+    unpolled_sessions: int = 0
     rejected_messages: int = 0
     # HTTP status of the last local_reg; None if the machine was unreachable.
     # 404 means the Wi-Fi module refuses LAN mode, seen after a module restart
@@ -97,6 +100,7 @@ class LanLink:
         probe_timeout: float = 5.0,
         register_timeout: float = 5.0,
         max_backoff: float = 60.0,
+        max_hung_backoff: float = 600.0,
     ) -> None:
         self.device_ip = device_ip
         self.dsn = dsn
@@ -109,6 +113,7 @@ class LanLink:
         self._probe_timeout = probe_timeout
         self._register_timeout = register_timeout
         self._max_backoff = max_backoff
+        self._max_hung_backoff = max_hung_backoff
 
         self.state = LinkState.IDLE
         self.stats = LinkStats()
@@ -123,6 +128,8 @@ class LanLink:
         # Set by the first commands poll of a session. A module that does the key
         # exchange but never polls (seen when its firmware hangs) gets backoff.
         self._session_polled = False
+        # False when the last notify (PUT local_reg) did not reach the module.
+        self._notify_reached = True
         self._wake = asyncio.Event()
         self._active = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -201,7 +208,7 @@ class LanLink:
             await asyncio.wait_for(asyncio.shield(item.delivered), timeout)
         except TimeoutError:
             self._withdraw(item)
-            raise CommandTimeout(f"machine did not fetch {what} within {timeout}s") from None
+            raise NotFetched(f"machine did not fetch {what} within {timeout}s") from None
         except asyncio.CancelledError:
             # A cancelled caller must not have its command executed later, e.g.
             # a brew that was given up on. Once fetched it cannot be recalled.
@@ -233,6 +240,7 @@ class LanLink:
             time_1=str(kx["time_1"]),
             time_2=time_2,
         )
+        self._session_polled = False
         self.stats.key_exchanges += 1
         self.stats.last_key_exchange = self._touch()
         _LOGGER.debug("%s: key exchange (key_id %s)", self.device_ip, kx.get("key_id"))
@@ -244,6 +252,7 @@ class LanLink:
         self._touch()
         self._polled.set()
         self._session_polled = True
+        self.stats.unpolled_sessions = 0
         while self._outgoing and self._outgoing[0].delivered.done():
             self._outgoing.popleft()  # timed out by the caller in the meantime
         item = self._outgoing.popleft() if self._outgoing else None
@@ -331,6 +340,7 @@ class LanLink:
     async def _register(self) -> bool:
         self._set_state(LinkState.REGISTERING)
         self._key_exchanged.clear()
+        self._polled.clear()
         self._session_polled = False
         self.stats.registrations += 1
         if not await self._local_reg("POST"):
@@ -344,13 +354,22 @@ class LanLink:
     async def _alive(self) -> bool:
         """Notify the machine and require a commands poll in response."""
         self._polled.clear()
-        if not await self._local_reg("PUT"):
+        self._notify_reached = await self._local_reg("PUT")
+        if not self._notify_reached:
             return False
         try:
             await asyncio.wait_for(self._polled.wait(), self._probe_timeout)
         except TimeoutError:
             return False
         return True
+
+    async def _first_poll(self) -> bool:
+        """After the key exchange the module polls on its own; else notify once."""
+        if self._session_polled:
+            return True
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._polled.wait(), self._probe_timeout)
+        return self._session_polled or await self._alive()
 
     async def _run(self) -> None:
         backoff = 1.0  # registration failures
@@ -362,31 +381,46 @@ class LanLink:
                 backoff = min(backoff * 2, self._max_backoff)
                 continue
             backoff = 1.0
-            self._set_state(LinkState.ACTIVE)
-            # The key exchange is followed by a poll on its own; queued work goes out then.
-            while True:
-                # Clear first, then look at the queue: work queued while the
-                # previous probe was running must not wait for the keepalive.
-                self._wake.clear()
-                if not self._outgoing:
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(self._wake.wait(), self._keepalive)
-                if not await self._alive():
-                    self.stats.liveness_failures += 1
-                    break
-            if self._session_polled:
+            # Only a module that fetches commands is usable: a hung firmware
+            # still answers local_reg and does the key exchange (36 h, 2026-11).
+            if await self._first_poll():
                 hung_backoff = 1.0
+                self._set_state(LinkState.ACTIVE)
+                while True:
+                    # Clear first, then look at the queue: work queued while the
+                    # previous probe was running must not wait for the keepalive.
+                    self._wake.clear()
+                    if not self._outgoing:
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(self._wake.wait(), self._keepalive)
+                    if not await self._alive():
+                        self.stats.liveness_failures += 1
+                        break
                 _LOGGER.info("%s: no response to notify, registering again", self.device_ip)
+                continue
+            if not self._notify_reached:
+                # The module went away (network error): a registration failure.
+                self._set_state(LinkState.IDLE)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, self._max_backoff)
                 continue
             # Key exchange done, but not a single commands poll: registering again
             # at once would only repeat that, every few seconds, for as long as the
             # module hangs.
+            self.stats.unpolled_sessions += 1
             _LOGGER.info(
-                "%s: Wi-Fi module did the key exchange but never polled, "
-                "registering again in %.0fs",
+                "%s: Wi-Fi module did the key exchange but never fetched commands "
+                "(%d sessions in a row), registering again in %.0fs",
                 self.device_ip,
+                self.stats.unpolled_sessions,
                 hung_backoff,
             )
             self._set_state(LinkState.IDLE)
-            await asyncio.sleep(hung_backoff)
-            hung_backoff = min(hung_backoff * 2, self._max_backoff)
+            # A module that starts polling again ends the pause at once.
+            self._polled.clear()
+            try:
+                await asyncio.wait_for(self._polled.wait(), hung_backoff)
+            except TimeoutError:
+                hung_backoff = min(hung_backoff * 2, self._max_hung_backoff)
+            else:
+                hung_backoff = 1.0
