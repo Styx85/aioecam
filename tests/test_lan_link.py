@@ -123,20 +123,51 @@ async def test_dead_session_is_detected_and_reregistered(
 
 
 async def test_module_that_never_polls_gets_backoff(server: LanServer, device: FakeDevice) -> None:
-    link = link_to(server, device, keepalive=0.05, probe_timeout=0.1, max_backoff=0.8)
+    link = link_to(server, device, keepalive=0.05, probe_timeout=0.1, max_hung_backoff=0.8)
     await link.wait_active(2)
+    states: list[LinkState] = []
+    link.on_state(states.append)
     device.polls = False  # key exchange still works, commands are never fetched
     device.drop_session()
-    await eventually(lambda: link.stats.liveness_failures >= 1)
+    await eventually(lambda: link.stats.unpolled_sessions >= 1)
     start = link.stats.registrations
     await asyncio.sleep(2.5)
-    # Without backoff a session lasts keepalive + probe (0.15 s): ~16 registrations.
+    # Without backoff a session lasts about two probe timeouts: ~10 registrations.
     # With pauses of 1.0 / 0.8 / 0.8 s (capped after doubling) there are about 3.
     hung = link.stats.registrations - start
     assert 1 <= hung <= 5
+    assert link.stats.unpolled_sessions >= 2
+    # A module that never fetches commands is never reported usable.
+    assert LinkState.ACTIVE not in states
     device.polls = True
     await connected(link, device)
+    assert link.stats.unpolled_sessions == 0
     assert (await link.read("d302_monitor", timeout=2)).value == MONITOR
+
+
+async def test_hung_pause_ends_when_the_module_polls_again(
+    server: LanServer, device: FakeDevice
+) -> None:
+    link = link_to(server, device, keepalive=0.05, probe_timeout=0.1, max_hung_backoff=30)
+    await link.wait_active(2)
+    device.polls = False
+    device.drop_session()
+    await eventually(lambda: link.stats.unpolled_sessions >= 2)  # pause now 2 s
+    device.polls = True
+    # A late commands poll within the pause ends it, not the timer.
+    await device._poll_until_empty()
+    await link.wait_active(1)
+
+
+async def test_unreachable_module_is_not_counted_as_hung(
+    server: LanServer, device: FakeDevice
+) -> None:
+    link = link_to(server, device, keepalive=0.05, probe_timeout=0.1)
+    await link.wait_active(2)
+    await device.stop()  # gone from the network: local_reg fails
+    await asyncio.sleep(1.0)
+    assert link.stats.unpolled_sessions == 0
+    assert link.state is not LinkState.ACTIVE
 
 
 async def test_device_restart_rekeys_in_place(server: LanServer, device: FakeDevice) -> None:
