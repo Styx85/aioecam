@@ -120,6 +120,9 @@ class LanLink:
         self._cmd_ids = itertools.count(1)
         self._key_exchanged = asyncio.Event()
         self._polled = asyncio.Event()
+        # Set by the first commands poll of a session. A module that does the key
+        # exchange but never polls (seen when its firmware hangs) gets backoff.
+        self._session_polled = False
         self._wake = asyncio.Event()
         self._active = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -240,6 +243,7 @@ class LanLink:
         session = self._require_session()
         self._touch()
         self._polled.set()
+        self._session_polled = True
         while self._outgoing and self._outgoing[0].delivered.done():
             self._outgoing.popleft()  # timed out by the caller in the meantime
         item = self._outgoing.popleft() if self._outgoing else None
@@ -327,6 +331,7 @@ class LanLink:
     async def _register(self) -> bool:
         self._set_state(LinkState.REGISTERING)
         self._key_exchanged.clear()
+        self._session_polled = False
         self.stats.registrations += 1
         if not await self._local_reg("POST"):
             return False
@@ -348,7 +353,8 @@ class LanLink:
         return True
 
     async def _run(self) -> None:
-        backoff = 1.0
+        backoff = 1.0  # registration failures
+        hung_backoff = 1.0  # sessions without a single commands poll
         while True:
             if not await self._register():
                 self._set_state(LinkState.IDLE)
@@ -367,5 +373,20 @@ class LanLink:
                         await asyncio.wait_for(self._wake.wait(), self._keepalive)
                 if not await self._alive():
                     self.stats.liveness_failures += 1
-                    _LOGGER.info("%s: no response to notify, registering again", self.device_ip)
                     break
+            if self._session_polled:
+                hung_backoff = 1.0
+                _LOGGER.info("%s: no response to notify, registering again", self.device_ip)
+                continue
+            # Key exchange done, but not a single commands poll: registering again
+            # at once would only repeat that, every few seconds, for as long as the
+            # module hangs.
+            _LOGGER.info(
+                "%s: Wi-Fi module did the key exchange but never polled, "
+                "registering again in %.0fs",
+                self.device_ip,
+                hung_backoff,
+            )
+            self._set_state(LinkState.IDLE)
+            await asyncio.sleep(hung_backoff)
+            hung_backoff = min(hung_backoff * 2, self._max_backoff)

@@ -43,6 +43,8 @@ class FakeDevice:
         self.registrations: list[str] = []  # "POST" / "PUT"
         self.key_exchanges = 0
         self.responsive = True  # False: accepts local_reg but never calls back
+        # False: does the key exchange but never polls commands (hung module firmware)
+        self.polls = True
         # False: module restarted without cloud; no DSN in regtoken.json, local_reg -> 404
         self.lan_enabled = True
         # Hook for a simulated machine behind the module: called for every property write.
@@ -147,6 +149,8 @@ class FakeDevice:
         await self._poll_until_empty()
 
     async def _poll_until_empty(self) -> None:
+        if not self.polls:
+            return
         async with self._lock:  # the real module polls one request at a time
             while self._session is not None:
                 assert self._http and self._target
